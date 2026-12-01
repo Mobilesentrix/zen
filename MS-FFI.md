@@ -73,6 +73,29 @@ A load that was already in flight when the invalidation happened never re-insert
 (Go: wrap as `engine.InvalidateDecision(key)` / `engine.ClearDecisions()`; module-go calls
 them from its rule-refresh path.)
 
+### Read cache (ABI addition)
+
+Engines created with the database node keep the rows of database steps that opted in (§3 "Read
+cache"). For incident use and monitoring:
+
+```c
+/* Drops the kept answers of `instance` (connection id or alias), or every kept answer when
+   `instance` is NULL; writes how many were dropped to `dropped` when it is not NULL. Returns 0
+   (also for an engine without the database node), or 1 (InvalidArgument) when `engine` is NULL,
+   `instance` is not UTF-8 or names no connection. */
+uint8_t zen_engine_flush_read_cache(const struct ZenEngineStruct *engine,
+                                    const char *instance,
+                                    uint64_t *dropped);
+
+/* {"entries","bytes","maxBytes","hits","misses","bypasses"} as JSON in malloc memory the caller
+   frees with free(); NULL when `engine` is NULL or has no database node. */
+char *zen_engine_read_cache_stats(const struct ZenEngineStruct *engine);
+```
+
+Both are safe to call while other threads evaluate; a flush does not stop a fetch already in
+flight, whose rows are kept when it completes.
+(Go: wrap as `engine.FlushReadCache(instance)` / `engine.ReadCacheStats()`.)
+
 ### Created decisions (behaviour change, no ABI change)
 
 `zen_engine_create_decision(engine, content)` returns a **prepared** decision: the graph is
@@ -177,9 +200,13 @@ as code 7 `EvaluationError`, details e.g.
     "pg-main": { "url": "postgres://user:pass@pg:5432/app" }
   },
   "default": "ddd3956b-d0e7-428d-a62d-35b728a5bd23",
-  "workerThreads": 2
+  "workerThreads": 2,
+  "readCache": { "maxBytes": 67108864, "maxEntryBytes": 2097152, "maxEntryRows": 10000 }
 }
 ```
+
+* `readCache` (optional; every field optional, defaults shown): limits of the read cache (§3).
+  `maxBytes: 0` turns it off for every step.
 
 * Keys of `connections` are the editor's `instance` ids; `aliases` lets a node's
   `instanceName` (or any other label) resolve to the same pool.
@@ -292,11 +319,33 @@ both are accepted:
 | `passThrough` | merge result into the node input | `true` |
 | `inputField` | expression selecting the node input | whole input |
 | `executionMode` | `"single"` or `"loop"` (one query per element of `inputField`) | `"single"` |
+| `cache` | `{"ttlSeconds": n}`: keep this read's answer for `n` seconds, at least 30 (§3 "Read cache") | not kept |
 
 `selectedTables` / `whereClauseGroup` are not read by the node itself: the conversion compiles
 them into `query` (module-go, or `ms_zen_database::editor`). Other fields (`engine`, `database`, `instanceName`, …) are ignored.
 Result: `{"rows": [ {col: value…} ], "rowsCount": n}` placed at `outputPath`; trace data is the
 same object (array of them in loop mode). Every other custom-node kind goes to the Go callback.
+
+### Read cache
+
+A read-only step (see below) with `cache.ttlSeconds` > 0 keeps its rows in the engine for that long;
+a value under 30 counts as 30 and there is no maximum. The key is the connection, the SQL as written and every bound
+value, the same key the per-evaluation sharing uses; so any rule, version or caller of the engine
+asking the same question within the TTL gets the kept rows, and different inputs never share. The
+TTL counts from when the rows arrived; a step's own TTL decides whether kept rows are fresh enough
+for it. Steps without the setting never read or fill the cache, and their trace is unchanged.
+
+* One fetch at a time per key: callers that miss a key while its fetch runs wait for that fetch.
+* Errors and timeouts are never kept; the callers waiting on that fetch get the same error.
+* An answer above `maxEntryRows` rows or `maxEntryBytes` (approximate decoded size) is returned but
+  not kept. The cache stays under `maxBytes`, evicting the least recently used answers.
+* The cache belongs to the engine (one per pod); pods fetch on their own schedule.
+* A step that set `cache` reports what happened in its trace (each item's trace in loop mode):
+  `"cache": {"status": "hit", "ageMs": 1234, "scope": "engine", "ttlSeconds": 300}` (`scope`
+  `"evaluation"`: an identical query earlier in the same call), `{"status": "miss", "kept": true,
+  "ttlSeconds": 300}` (`kept` false: above the entry limits, or the fetch failed), or
+  `{"status": "bypass"}` (cache off, or the statement is not read-only). `ttlSeconds` is the TTL
+  the step used (absent when the engine's cache is off). The node's output never contains it.
 
 ### Read-only statements
 

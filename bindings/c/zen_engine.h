@@ -225,3 +225,20 @@ struct ZenResult_ZenEngineStruct zen_engine_new_golang_with_database(const uintp
 struct ZenResult_ZenEngineStruct zen_engine_new_golang_with_loader_config_and_database(struct ZenEngineLoaderConfig config,
                                                                                        const uintptr_t *maybe_custom_node,
                                                                                        const char *database_config);
+
+/**
+ * Drops the read cache's kept answers of `instance` (connection id or alias), or every kept
+ * answer when `instance` is null. Writes how many were dropped to `dropped` when it is not null.
+ * Returns 0 (also for an engine without the database node, which keeps nothing), or 1
+ * (InvalidArgument) when `engine` is null, `instance` is not UTF-8 or names no connection.
+ */
+uint8_t zen_engine_flush_read_cache(const struct ZenEngineStruct *engine,
+                                    const char *instance,
+                                    uint64_t *dropped);
+
+/**
+ * The read cache's size and counters as JSON (`entries`, `bytes`, `maxBytes`, `hits`,
+ * `misses`, `bypasses`) in `malloc` memory the caller frees with `free()`; null when `engine`
+ * is null or has no database node.
+ */
+char *zen_engine_read_cache_stats(const struct ZenEngineStruct *engine);

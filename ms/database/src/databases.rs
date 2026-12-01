@@ -8,6 +8,7 @@ use crate::bind::BoundQuery;
 use crate::config::DatabaseConfig;
 use crate::connection::{Connection, ConnectionStats};
 use crate::error::DatabaseError;
+use crate::read_cache::{ReadCache, ReadCacheStats};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -63,6 +64,7 @@ pub struct Databases {
     by_name: HashMap<String, Arc<Connection>>,
     instances: Vec<String>,
     default: Option<Arc<Connection>>,
+    read_cache: ReadCache,
 }
 
 impl fmt::Debug for Databases {
@@ -236,6 +238,7 @@ impl Databases {
             by_name,
             instances,
             default,
+            read_cache: ReadCache::new(&config.read_cache),
         };
         if !eager.is_empty() {
             databases.block_on_db(async move {
@@ -280,6 +283,30 @@ impl Databases {
                     .map(|connection| (name.clone(), connection.stats()))
             })
             .collect()
+    }
+
+    pub(crate) fn read_cache(&self) -> &ReadCache {
+        &self.read_cache
+    }
+
+    /// Size and hit counters of the read cache.
+    pub fn read_cache_stats(&self) -> ReadCacheStats {
+        self.read_cache.stats()
+    }
+
+    /// Drops the read cache's kept answers of `instance` (id or alias), or every kept answer
+    /// when `None`. How many were dropped.
+    ///
+    /// # Errors
+    /// `instance` is not configured.
+    pub fn flush_read_cache(&self, instance: Option<&str>) -> Result<usize, DatabaseError> {
+        match instance.filter(|name| !name.is_empty()) {
+            Some(name) => {
+                let connection = self.resolve(Some(name))?;
+                Ok(self.read_cache.flush(Some(connection.name())))
+            }
+            None => Ok(self.read_cache.flush(None)),
+        }
     }
 
     pub fn instances(&self) -> &[String] {

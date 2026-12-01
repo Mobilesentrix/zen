@@ -1,10 +1,11 @@
 //! Per-evaluation de-duplication of identical queries.
 //!
-//! No row data is ever cached across requests. Inside one evaluate call, two identical lookups
+//! Inside one evaluate call, two identical lookups
 //! (same connection, same SQL, same bound values) share one round trip. The embedder opens the
 //! scope around the call with [`with_evaluation_scope`]; the table is a tokio task-local, exact
 //! even when several evaluations interleave on one thread, and dropped when the call returns.
-//! Outside a scope every query goes to the database.
+//! Outside a scope every query goes to the database. Keeping rows across calls is the opt-in
+//! read cache's job ([`crate::read_cache`]).
 
 use crate::bind::{BindValue, BoundQuery};
 use serde_json::Value;
@@ -29,10 +30,19 @@ impl DedupKey {
             params: query.params.clone(),
         }
     }
+
+    pub(crate) fn connection(&self) -> &str {
+        &self.connection
+    }
+
+    /// Approximate memory the key holds.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.connection.len() + self.sql.len() + self.params.len() * 32
+    }
 }
 
 /// Rows of one query, shared between everything that query answers.
-pub(crate) type SharedRows = Rc<Vec<Value>>;
+pub(crate) type SharedRows = Arc<Vec<Value>>;
 
 type Table = Rc<RefCell<HashMap<DedupKey, SharedRows>>>;
 
@@ -89,7 +99,7 @@ mod tests {
     #[tokio::test]
     async fn outside_a_scope_nothing_is_remembered() {
         assert!(!in_evaluation_scope());
-        store(key("SELECT 1", 1), Rc::new(vec![json!({"a": 1})]));
+        store(key("SELECT 1", 1), Arc::new(vec![json!({"a": 1})]));
         assert_eq!(get(&key("SELECT 1", 1)), None);
     }
 
@@ -98,7 +108,7 @@ mod tests {
         with_evaluation_scope(async {
             assert!(in_evaluation_scope());
             assert_eq!(get(&key("SELECT 1", 1)), None);
-            store(key("SELECT 1", 1), Rc::new(vec![json!({"a": 1})]));
+            store(key("SELECT 1", 1), Arc::new(vec![json!({"a": 1})]));
             assert_eq!(get(&key("SELECT 1", 1)), Some(vec![json!({"a": 1})]));
             // a different bound value or SQL is a different query
             assert_eq!(get(&key("SELECT 1", 2)), None);
@@ -128,7 +138,7 @@ mod tests {
         local
             .run_until(async {
                 let a = tokio::task::spawn_local(with_evaluation_scope(async {
-                    store(key("SELECT 1", 1), Rc::new(vec![json!({"from": "a"})]));
+                    store(key("SELECT 1", 1), Arc::new(vec![json!({"from": "a"})]));
                     tokio::task::yield_now().await;
                     get(&key("SELECT 1", 1))
                 }));

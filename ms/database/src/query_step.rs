@@ -3,13 +3,14 @@
 use crate::bind::{bind, BindError, BoundQuery, NodeLabel};
 use crate::connection::Connection;
 use crate::databases::Databases;
+use crate::read_cache::CacheOutcome;
 use crate::scope::{self, DedupKey, SharedRows};
 use crate::template::QueryTemplate;
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 use zen_engine::nodes::failure::{
     missing_reads, FailedNode, FailureKind, FailurePart, NodeFailure,
 };
@@ -19,8 +20,8 @@ use zen_expression::Variable;
 /// total across evaluations).
 const LOOP_CONCURRENCY: usize = 8;
 
-/// The rows of one query, or why they could not be fetched.
-type QueryResult = Result<SharedRows, Box<FailedNode>>;
+/// The rows of one query and what the read cache did for it, or why they could not be fetched.
+type QueryResult = Result<(SharedRows, CacheOutcome), Box<FailedNode>>;
 
 /// Everything that stays the same across the queries of one node run.
 #[derive(Clone, Copy)]
@@ -30,6 +31,8 @@ pub(crate) struct QueryStep<'a> {
     pub(crate) template: &'a QueryTemplate,
     pub(crate) label: NodeLabel<'a>,
     pub(crate) connection: &'a Arc<Connection>,
+    /// How long the read cache keeps this step's answers; `None`: the step did not opt in.
+    pub(crate) ttl: Option<Duration>,
 }
 
 impl QueryStep<'_> {
@@ -37,10 +40,11 @@ impl QueryStep<'_> {
     pub(crate) async fn query_once(
         &self,
         context: &Variable,
-    ) -> Result<Vec<Value>, Box<FailedNode>> {
+    ) -> Result<(Vec<Value>, CacheOutcome), Box<FailedNode>> {
         let bound =
             bind(self.template, context, self.label).map_err(|e| bind_failure(&e, context))?;
-        self.execute_bound(bound).await.map(unshare)
+        let (rows, outcome) = self.execute_bound(bound).await?;
+        Ok((unshare(rows), outcome))
     }
 
     /// Loop mode: one query per item. The result per item is in item order and ends at the first
@@ -126,32 +130,58 @@ impl QueryStep<'_> {
     }
 
     /// Runs a bound query. Inside one evaluation scope a read-only query identical to one
-    /// already run on the same connection is answered from those rows (never from a previous
-    /// call); any other statement always goes to the database.
+    /// already run on the same connection is answered from those rows. A read-only query of a step
+    /// with a TTL is then answered from the engine's read cache when it holds rows younger than
+    /// the TTL. Any other statement always goes to the database.
     async fn execute_bound(&self, bound: BoundQuery) -> QueryResult {
-        let key = (self.connection.dedupe() && self.template.is_read_only())
+        let read_only = self.template.is_read_only();
+        let key = (read_only && (self.connection.dedupe() || self.ttl.is_some()))
             .then(|| DedupKey::new(self.connection.name(), &bound));
-        if let Some(rows) = key.as_ref().and_then(scope::lookup) {
-            return Ok(rows);
+        let cache = self.databases.read_cache();
+        if self.connection.dedupe() {
+            if let Some(rows) = key.as_ref().and_then(scope::lookup) {
+                let outcome = if self.ttl.is_some() {
+                    cache.record_evaluation_hit();
+                    CacheOutcome::Hit {
+                        age: Duration::ZERO,
+                        shared: false,
+                    }
+                } else {
+                    cache.record_bypass();
+                    CacheOutcome::Bypass
+                };
+                return Ok((rows, outcome));
+            }
         }
-        let rows = self
-            .databases
-            .execute(self.connection, bound)
-            .await
-            .map_err(|e| {
-                let failure = NodeFailure::new(FailureKind::Evaluation, e.to_string())
-                    .with_part(FailurePart::Query)
-                    .with_expression(self.sql);
-                Box::new(FailedNode::new(
-                    failure,
-                    format!("Database query execution failed: {e}"),
-                ))
-            })?;
-        let rows = Rc::new(rows);
-        if let Some(key) = key {
+        let (rows, outcome) = match (self.ttl, key.as_ref()) {
+            (Some(ttl), Some(key)) => {
+                cache
+                    .get_or_fetch(key, ttl, || self.databases.execute(self.connection, bound))
+                    .await
+            }
+            _ => {
+                cache.record_bypass();
+                let rows = self
+                    .databases
+                    .execute(self.connection, bound)
+                    .await
+                    .map(Arc::new);
+                (rows, CacheOutcome::Bypass)
+            }
+        };
+        let rows = rows.map_err(|e| {
+            let failure = NodeFailure::new(FailureKind::Evaluation, e.to_string())
+                .with_part(FailurePart::Query)
+                .with_expression(self.sql);
+            Box::new(FailedNode::new(
+                failure,
+                format!("Database query execution failed: {e}"),
+            ))
+        })?;
+        if let Some(key) = key.filter(|_| self.connection.dedupe()) {
             scope::store(key, rows.clone());
         }
-        Ok(rows)
+        Ok((rows, outcome))
     }
 }
 
@@ -161,14 +191,15 @@ fn hand_out_rows(
     answers: Vec<Result<usize, Box<FailedNode>>>,
     rows: Vec<QueryResult>,
 ) -> Vec<QueryResult> {
-    let mut rows: Vec<Result<SharedRows, Option<Box<FailedNode>>>> =
-        rows.into_iter().map(|row| row.map_err(Some)).collect();
+    // A failure is taken by the first item it answers; later items of that query stop the list.
+    type Pending = Result<(SharedRows, CacheOutcome), Option<Box<FailedNode>>>;
+    let mut rows: Vec<Pending> = rows.into_iter().map(|row| row.map_err(Some)).collect();
     let mut results = Vec::with_capacity(answers.len());
     for answer in answers {
         let result = match answer {
             Err(failure) => Err(failure),
             Ok(query_index) => match &mut rows[query_index] {
-                Ok(shared) => Ok(shared.clone()),
+                Ok((shared, outcome)) => Ok((shared.clone(), *outcome)),
                 Err(failure) => match failure.take() {
                     Some(failure) => Err(failure),
                     // an earlier item with this query failed; the list already ended
@@ -187,7 +218,7 @@ fn hand_out_rows(
 
 /// The rows for one consumer: moved out when nobody else holds them, copied otherwise.
 pub(crate) fn unshare(rows: SharedRows) -> Vec<Value> {
-    Rc::try_unwrap(rows).unwrap_or_else(|shared| shared.as_ref().clone())
+    Arc::try_unwrap(rows).unwrap_or_else(|shared| shared.as_ref().clone())
 }
 
 /// A placeholder that could not be bound: the placeholder, its kind and, for a null, the paths

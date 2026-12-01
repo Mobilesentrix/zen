@@ -13,6 +13,13 @@ Base: upstream `zen-engine-v2.1.6`. See [FORK.md](FORK.md) for files and reasons
 
 ### Added
 
+- Read cache for database steps: a step with `"cache": {"ttlSeconds": n}` keeps the rows of its
+  read-only query for `n` seconds (a lower value counts as 30; no maximum), shared by every rule and
+  caller of the engine asking the same question (connection, SQL and bound values). One fetch at a
+  time per key, errors never kept, answers above `maxEntryRows`/`maxEntryBytes` not kept, the cache
+  held under `maxBytes` with least-recently-used eviction (`readCache` in the database config). The
+  step's trace reports `cache` (hit/miss/bypass, age, TTL); other steps' traces are unchanged.
+  `zen_engine_flush_read_cache` and `zen_engine_read_cache_stats` in the C API.
 - Database node (custom node kind `database`) for MySQL, StarRocks and Postgres: `{{ expr }}`
   placeholders bound as parameters, `{{#if}}` blocks, checked LIMIT/OFFSET, loop mode,
   `resultHandling`, connection pools on a private runtime.

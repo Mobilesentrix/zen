@@ -4,6 +4,7 @@
 mod basics;
 mod limits;
 mod loop_mode;
+mod read_cache;
 mod result_handling;
 mod round_trips;
 mod support;

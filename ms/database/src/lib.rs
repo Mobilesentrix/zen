@@ -19,6 +19,7 @@ pub mod editor;
 mod error;
 mod pool;
 mod query_step;
+mod read_cache;
 mod result_handling;
 mod scope;
 mod template;
@@ -36,6 +37,11 @@ pub use editor::{
     PrepareError,
 };
 pub use error::DatabaseError;
+pub use read_cache::{
+    CacheOutcome, ReadCacheConfig, ReadCacheStats, StepCache, DEFAULT_READ_CACHE_MAX_BYTES,
+    DEFAULT_READ_CACHE_MAX_ENTRY_BYTES, DEFAULT_READ_CACHE_MAX_ENTRY_ROWS,
+    READ_CACHE_MIN_TTL_SECONDS,
+};
 pub use result_handling::{
     NoneHandling, OneHandling, ResultHandling, ResultHandlingError, SeveralHandling, DETAIL_ROWS,
 };
