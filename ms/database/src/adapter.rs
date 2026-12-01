@@ -7,7 +7,8 @@
 //!       "instance": "<connection name>",          // optional when a default exists
 //!       "query": "SELECT ... WHERE sku IN ({{ skus }})",
 //!       "outputPath": "rows", "passThrough": true,  // defaults: "dbResult", true
-//!       "inputField": "order", "executionMode": "single" } } }
+//!       "inputField": "order", "executionMode": "single",
+//!       "cache": { "ttlSeconds": 300 } } } }               // optional: read cache, >= 30 s
 //! ```
 //! `useCustomQuery` + `customQuery` (the editor's raw shape) are accepted when `query` is absent.
 //! Any other kind is delegated to the fallback adapter (e.g. the Go custom-node callback).
@@ -16,6 +17,7 @@ use crate::bind::NodeLabel;
 use crate::connection::{Connection, PoolKind};
 use crate::databases::Databases;
 use crate::query_step::{unshare, QueryStep};
+use crate::read_cache::{CacheOutcome, StepCache};
 use crate::result_handling::{shape_result, ResultHandling};
 use crate::template::{Dialect, QueryTemplate};
 use hashlink::LruCache;
@@ -25,6 +27,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zen_engine::nodes::custom::{CustomNodeAdapter, CustomNodeRequest, NoopCustomNode};
 use zen_engine::nodes::failure::{FailedNode, FailureKind, FailurePart, NodeFailure};
 use zen_engine::nodes::{NodeError, NodeResponse, NodeResult};
@@ -68,6 +71,9 @@ struct NodeConfig {
     input_field: Option<String>,
     #[serde(default)]
     execution_mode: ExecutionMode,
+    /// Opt-in read cache: keep this step's answers for `ttlSeconds`, at least 30 (MS-FFI.md §3).
+    #[serde(default)]
+    cache: Option<StepCache>,
 }
 
 impl NodeConfig {
@@ -178,6 +184,7 @@ impl DatabaseCustomNode {
         let template = self
             .template_for(sql, &connection)
             .map_err(|f| node_error(node_id, f))?;
+        let ttl = self.databases.read_cache().ttl_for(config.cache);
         let step = QueryStep {
             databases: &self.databases,
             sql,
@@ -187,7 +194,12 @@ impl DatabaseCustomNode {
                 id: &request.node.id,
             },
             connection: &connection,
+            ttl,
         };
+        // Only a step that asked for the cache reports it: other steps keep today's trace.
+        let report_cache = config
+            .cache
+            .is_some_and(|c| c.ttl_seconds.is_some_and(|s| s > 0));
 
         let full_input = request.input.shallow_clone();
         let node_input =
@@ -198,16 +210,22 @@ impl DatabaseCustomNode {
         let handling = config.result_handling.as_ref().unwrap_or(&default_handling);
         let (output, trace) = match config.execution_mode {
             ExecutionMode::Single => {
-                let rows = step
+                let (rows, outcome) = step
                     .query_once(&node_input)
                     .await
                     .map_err(|f| node_error(node_id, f))?;
-                shape(rows, handling, node_id)?
+                let (output, trace) = shape(rows, handling, node_id)?;
+                let trace = if report_cache {
+                    with_cache(&trace, outcome, ttl)
+                } else {
+                    trace
+                };
+                (output, trace)
             }
             ExecutionMode::Loop => {
                 let items = loop_items(&node_input, &config, &connection)
                     .map_err(|f| node_error(node_id, f))?;
-                run_loop(step, items, handling, pass_through, node_id).await?
+                run_loop(step, items, handling, pass_through, report_cache, node_id).await?
             }
         };
 
@@ -348,15 +366,20 @@ async fn run_loop(
     items: Vec<Variable>,
     handling: &ResultHandling,
     pass_through: bool,
+    report_cache: bool,
     node_id: &Arc<str>,
 ) -> Result<(Variable, Variable), NodeError> {
     let fetched = step.query_items(&items).await;
     let mut outputs = Vec::with_capacity(items.len());
     let mut traces = Vec::with_capacity(items.len());
     for (mut item, rows) in items.into_iter().zip(fetched) {
-        let rows = rows.map(unshare).map_err(|f| node_error(node_id, f))?;
-        let (result, trace) = shape(rows, handling, node_id)?;
-        traces.push(trace);
+        let (rows, outcome) = rows.map_err(|f| node_error(node_id, f))?;
+        let (result, trace) = shape(unshare(rows), handling, node_id)?;
+        traces.push(if report_cache {
+            with_cache(&trace, outcome, step.ttl)
+        } else {
+            trace
+        });
         outputs.push(if pass_through {
             item.merge_clone(&result)
         } else {
@@ -364,6 +387,17 @@ async fn run_loop(
         });
     }
     Ok((Variable::from_array(outputs), Variable::from_array(traces)))
+}
+
+/// The trace with what the read cache did, added to a copy: the trace can be the output itself.
+fn with_cache(trace: &Variable, outcome: CacheOutcome, ttl: Option<Duration>) -> Variable {
+    let mut cache = outcome.to_json();
+    if let (Some(ttl), Some(object)) = (ttl, cache.as_object_mut()) {
+        object.insert("ttlSeconds".into(), ttl.as_secs().into());
+    }
+    trace
+        .dot_insert_detached("cache", Variable::from(cache))
+        .unwrap_or_else(|| trace.shallow_clone())
 }
 
 /// The node input without the engine-injected `$nodes` key.

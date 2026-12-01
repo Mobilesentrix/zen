@@ -30,6 +30,8 @@ pub(crate) struct ZenEngine {
     cache: Option<Arc<CachedLoader>>,
     /// Prepared (compiled) graphs of decisions created from JSON, keyed by their text.
     created: CreatedDecisionCache,
+    /// The database node's connections and read cache, when the engine has one.
+    databases: Option<Arc<ms_zen_database::Databases>>,
 }
 
 impl Deref for ZenEngine {
@@ -64,10 +66,15 @@ impl ZenEngine {
         } else {
             (Arc::new(loader), None)
         };
+        let databases = match &custom_node {
+            DynamicCustomNode::Database(node) => Some(node.databases().clone()),
+            _ => None,
+        };
         Self {
             engine: DecisionEngine::new(loader, Arc::new(custom_node)),
             cache,
             created: CreatedDecisionCache::new(),
+            databases,
         }
     }
 
@@ -104,6 +111,11 @@ impl ZenEngine {
                 self.engine.compile();
             }
         }
+    }
+
+    /// The database node's connections and read cache, when the engine has one.
+    pub fn databases(&self) -> Option<&Arc<ms_zen_database::Databases>> {
+        self.databases.as_ref()
     }
 
     /// Forgets every cached decision, including the prepared graphs of created decisions.

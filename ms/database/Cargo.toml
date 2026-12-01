@@ -32,7 +32,7 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }
 
 [features]
 default = []

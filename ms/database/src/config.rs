@@ -1,5 +1,6 @@
 //! Connection map configuration (JSON over the FFI, or built directly in Rust).
 
+use crate::read_cache::ReadCacheConfig;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,6 +35,9 @@ pub struct DatabaseConfig {
     /// Threads of the dedicated database I/O runtime (default 2).
     #[serde(default)]
     pub worker_threads: Option<usize>,
+    /// Limits of the opt-in read cache (MS-FFI.md §3); absent fields take the defaults.
+    #[serde(default)]
+    pub read_cache: ReadCacheConfig,
 }
 
 #[derive(Clone, Default, Deserialize)]
