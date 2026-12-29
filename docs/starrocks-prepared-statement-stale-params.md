@@ -1,8 +1,10 @@
 # StarRocks: a re-executed prepared statement with a subquery keeps its first parameters
 
 Status: draft upstream bug report (not filed). Workaround in this repo:
-`ms/database/src/connection.rs` (`reuses_prepared_statements`): on StarRocks every Lookup query
-is prepared, executed and closed; prepared statements are never re-executed.
+`ms/database/src/connection.rs` (`Connection::run_starrocks`): on StarRocks every Lookup query
+is prepared, executed and closed once its result is read; prepared statements are never
+re-executed. The close is sent after the result because of a second StarRocks problem, below
+("StarRocks 4.1.8: close overtakes execute").
 
 ## What the Rules Engine saw
 
@@ -96,22 +98,47 @@ whole story: the variant filtered on a non-key column is wrong too. Planning a q
 subquery appears to leave the first execution's values in the reused AST, so later
 `assignValues` calls no longer reach them. The SQL-level `EXECUTE` path is not affected.
 
-## Related upstream fix that matters for the workaround
+## StarRocks 4.1.8: close overtakes execute
 
 StarRocks #79860 (backports #79920 branch-4.1, #79921 branch-3.5, #79922 branch-4.0): before it,
 `COM_STMT_CLOSE` could decode the statement id in the wrong byte order and leave the statement in
-the connection's map. On branch-4.1 the shared 16 KiB receive buffer is switched to little-endian
-by any small `COM_STMT_EXECUTE`, which hides it; an execute packet over 16 KiB on a connection
-that has not yet had a small one leaves the following closes broken. Such statements stay in the
-FE until the connection ends (the crate's pools retire connections after `maxLifetime`, default
-30 min). In the 4.1 line the fix is in 4.1.7 (not in 4.1.5 / 4.1.6); in 3.5 it is not in 3.5.21.
-Recommend 4.1.7 or later for the StarRocks the Rules Engine reads.
+the connection's map (a leak until the connection ended). In the 4.1 line the fix is in 4.1.7; in
+3.5 it is not in 3.5.21.
+
+On 4.1.8 the fixed close exposed an ordering problem. sqlx's non-persistent path (what this crate
+used on StarRocks until December 2026) sends `COM_STMT_EXECUTE` and then `COM_STMT_CLOSE` before
+it reads the execute's result, which the MySQL protocol allows. The 4.1.8 FE hands each packet to
+a worker pool as its own task (`MySQLReadListener`); requests of one connection never run at the
+same time, but nothing keeps them in arrival order. When the close runs first, the execute fails
+with `1064 (HY000): msg: Not Found prepared statement, stmtName: <id>`. On admin.dev, after the
+28 Dec 2026 upgrade to 4.1.8, about a quarter of Database steps failed this way until the FE was
+rolled back to 4.1.4.
+
+`upstream_close_sent_behind_execute` in `ms/database/tests/starrocks_prepared.rs` measures it on
+one connection, 200 point lookups each (local `starrocks/allin1-ubuntu` containers):
+
+| StarRocks | close sent right behind the execute | close sent after the result is read |
+|---|---|---|
+| 4.1.8-b16342f | 38–60 of 200 lost (three runs) | 0 of 200 |
+| 4.1.4-4a9848e | 0 of 200 | 0 of 200 |
+
+The crate now caches the statement for its one execution (sqlx's persistent path sends no close)
+and clears the connection's cache once the result is read, which sends the close then; the next
+command on that connection is a prepare under a new id, so its order against the close does not
+matter. A connection dropped before the clear (timeout, cancelled evaluation) or whose clear fails
+is detached and closed, so no statement is ever re-executed. sqlx falls back to its
+non-persistent path when the cache capacity is 0, so MySQL-protocol connections keep at least 1.
+`back_to_back_queries_on_one_connection_never_lose_their_statement` (500 queries on one
+connection) fails on 4.1.8 without this (79 of 500) and passes with it on 4.1.4 and 4.1.8.
+
+Worth reporting upstream: any client that sends an execute and its close back to back is affected.
 
 ## Cost of the workaround
 
 One extra round trip (`COM_STMT_PREPARE`) per query; `COM_STMT_CLOSE` has no reply. Measured on
 one warm connection to a local 4.1.4 container (`tests/starrocks_prepared.rs`,
-`prepare_cost_per_query`, 300 calls each, debug build):
+`prepare_cost_per_query`, 300 calls each, debug build; November 2026, when the close was sent
+behind the execute — sending it after the result costs the same):
 
 | query | kept and re-executed (wrong) | prepared every call |
 |---|---|---|
@@ -125,5 +152,6 @@ for a plan the FE should not have reused.
 
 `upstream_starrocks_reexecuted_statement_keeps_first_parameters` in
 `ms/database/tests/starrocks_prepared.rs` asserts the bug. When it fails against the StarRocks in
-use, the server re-binds parameters correctly; then `reuses_prepared_statements` may return true
-for StarRocks again (after running the whole file against that version).
+use, the server re-binds parameters correctly; then `Connection::run_starrocks` may keep its
+statements cached across queries (no cache clear), after running the whole file against that
+version. It still holds on 4.1.8-b16342f.

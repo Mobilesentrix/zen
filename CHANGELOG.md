@@ -6,6 +6,14 @@ Base: upstream `zen-engine-v2.1.6`. See [FORK.md](FORK.md) for files and reasons
 
 ### Fixed
 
+- StarRocks 4.1.8: about one Database step in four failed with `1064 (HY000): msg: Not Found
+  prepared statement`. sqlx's non-persistent path sends `COM_STMT_CLOSE` right behind
+  `COM_STMT_EXECUTE`, and 4.1.8 (which frees closed statements since StarRocks #79860) may run the
+  close first. On StarRocks a statement is now cached for its one execution and closed only once
+  its result is read; it is still never re-executed, and a connection that may still hold one
+  (timeout, cancellation, failed close) is closed instead of returned to the pool. MySQL-protocol
+  connections keep at least one cached statement (`statementCacheCapacity: 0` counts as 1).
+  `docs/starrocks-prepared-statement-stale-params.md`, "StarRocks 4.1.8: close overtakes execute".
 - StarRocks Lookups with a subquery could return another request's row: StarRocks re-executes a
   prepared statement with the parameters of its first execution. On StarRocks every query is now
   prepared, executed and closed (one extra round trip, about 1 ms for a point lookup, 8 ms for a

@@ -56,8 +56,9 @@ pub struct ConnectionConfig {
     pub idle_timeout: Option<u64>,
     /// Milliseconds.
     pub max_lifetime: Option<u64>,
-    /// Prepared statements cached per connection (sqlx default 100). Not used on StarRocks,
-    /// which never re-executes a prepared statement (see `connection::reuses_prepared_statements`).
+    /// Prepared statements cached per connection (sqlx default 100); at least 1 on MySQL
+    /// protocol. StarRocks never re-executes one: each query's statement is closed once its
+    /// result is read (see `Connection::run_starrocks`).
     pub statement_cache_capacity: Option<usize>,
     /// Open `minConnections` (at least one) at engine creation and fail if unreachable.
     /// Default false: pools are created lazily so one unreachable instance does not stop

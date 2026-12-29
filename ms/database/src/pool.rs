@@ -71,7 +71,7 @@ fn mysql_pool(
         .no_engine_substitution(false)
         .disable_statement_logging();
     if let Some(capacity) = config.statement_cache_capacity {
-        options = options.statement_cache_capacity(capacity);
+        options = options.statement_cache_capacity(mysql_statement_cache_capacity(capacity));
     }
     let pool = pool_options::<sqlx::MySql>(MySqlPoolOptions::new(), config)
         .after_connect(move |connection, _| {
@@ -105,6 +105,13 @@ fn postgres_pool(
         })
         .connect_lazy_with(options);
     Ok(Pool::Postgres(pool))
+}
+
+/// At least 1 on MySQL protocol: with no cache sqlx closes a statement right behind its
+/// execute, which StarRocks may run first (`Connection::run_starrocks`). The flavor is not
+/// known yet here (`mysql://` may be StarRocks), so MySQL gets the same floor.
+fn mysql_statement_cache_capacity(configured: usize) -> usize {
+    configured.max(1)
 }
 
 /// Decides once per pool whether the MySQL-protocol server is StarRocks: `current_version()` is a
@@ -181,4 +188,16 @@ fn pool_options<DB: sqlx::Database>(
         options = options.test_before_acquire(value);
     }
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mysql_statement_cache_capacity;
+
+    #[test]
+    fn mysql_statement_cache_keeps_at_least_one_entry() {
+        assert_eq!(mysql_statement_cache_capacity(0), 1);
+        assert_eq!(mysql_statement_cache_capacity(1), 1);
+        assert_eq!(mysql_statement_cache_capacity(100), 100);
+    }
 }

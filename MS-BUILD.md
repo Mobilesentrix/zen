@@ -113,10 +113,14 @@ MS_TESTDB_PG_URL="postgres://testdb:${PGPW}@testdb-postgres:5432/samplePg" \
 ### StarRocks prepared statements (any StarRocks FE)
 
 `tests/starrocks_prepared.rs` creates its own fixture (`ms_zen_stale_params`) and checks that a
-Lookup with a correlated subquery returns the row asked for on one reused connection, that the
-server bug it works around is still there (`upstream_starrocks_reexecuted_statement_keeps_first_parameters`),
-and prints the per-query cost of re-preparing (`PREPARE_COST` lines). See
-`docs/starrocks-prepared-statement-stale-params.md`.
+Lookup with a correlated subquery returns the row asked for on one reused connection, that 500
+back-to-back queries on one connection never lose their statement (StarRocks 4.1.8 may run a
+close before the execute ahead of it), that a cancelled query never leaves a statement to reuse,
+and that the server bug it works around is still there
+(`upstream_starrocks_reexecuted_statement_keeps_first_parameters`). It prints the per-query cost
+of re-preparing (`PREPARE_COST` lines) and how often the server loses a statement whose close is
+sent right behind its execute (`CLOSE_RACE` lines). Run it against every StarRocks version the
+Rules Engine reads. See `docs/starrocks-prepared-statement-stale-params.md`.
 
 ```bash
 docker network create ms-zen-sr

@@ -180,8 +180,9 @@ fn upstream_starrocks_reexecuted_statement_keeps_first_parameters() {
 }
 
 /// What re-preparing costs: per-query latency on one warm connection, statement kept and
-/// re-executed (the sqlx default, wrong on StarRocks) vs prepared + executed + closed every
-/// time (what the crate does on StarRocks). Prints `PREPARE_COST` lines; asserts nothing.
+/// re-executed (the sqlx default, wrong on StarRocks) vs prepared + executed, then closed once
+/// the result is read (what the crate does on StarRocks). Prints `PREPARE_COST` lines; asserts
+/// nothing.
 #[test]
 #[ignore = "needs a StarRocks FE (MS_TEST_STARROCKS_URL)"]
 fn prepare_cost_per_query() {
@@ -192,7 +193,7 @@ fn prepare_cost_per_query() {
         let point = "SELECT r.run_id AS runId FROM ms_zen_stale_params.po_plan_run r \
                      WHERE r.run_date = ? AND r.run_id = ?";
         for (name, sql) in [("point lookup", point), ("correlated subquery", SUBQUERY_SQL)] {
-            for persistent in [true, false] {
+            for reused in [true, false] {
                 let mut samples = Vec::with_capacity(N);
                 for i in 0..N {
                     let (date, run_id) = RUNS[i % RUNS.len()];
@@ -200,21 +201,144 @@ fn prepare_cost_per_query() {
                     sqlx::query(sql)
                         .bind(date)
                         .bind(run_id)
-                        .persistent(persistent)
                         .fetch_all(&mut connection)
                         .await
                         .unwrap();
+                    if !reused {
+                        connection.clear_cached_statements().await.unwrap();
+                    }
                     samples.push(started.elapsed());
                 }
                 samples.sort();
                 let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize];
                 println!(
-                    "PREPARE_COST {name:<20} persistent={persistent:<5} p50 {:>8.2?} p90 {:>8.2?} min {:>8.2?}",
+                    "PREPARE_COST {name:<20} reused={reused:<5} p50 {:>8.2?} p90 {:>8.2?} min {:>8.2?}",
                     at(0.5),
                     at(0.9),
                     samples[0]
                 );
             }
+        }
+    });
+}
+
+const POINT_SQL: &str = "SELECT r.run_id AS runId FROM ms_zen_stale_params.po_plan_run r \
+     WHERE r.run_date = ? AND r.run_id = ?";
+
+fn is_lost_statement(error: &str) -> bool {
+    error.contains("Not Found prepared statement")
+}
+
+/// StarRocks 4.1.8 may run a `COM_STMT_CLOSE` before the `COM_STMT_EXECUTE` sent just ahead
+/// of it; the crate closes a statement only once its result is read. 500 back-to-back
+/// parameterised queries on one connection: none fails, each returns the row asked for.
+#[test]
+#[ignore = "needs a StarRocks FE (MS_TEST_STARROCKS_URL)"]
+fn back_to_back_queries_on_one_connection_never_lose_their_statement() {
+    const N: usize = 500;
+    ensure_fixture();
+    let databases = one_connection();
+    let connection = databases.resolve(Some("sr")).unwrap();
+    let rt = runtime();
+    let mut failures = Vec::new();
+    for i in 0..N {
+        let (date, run_id) = RUNS[i % RUNS.len()];
+        let query = BoundQuery {
+            sql: POINT_SQL.into(),
+            params: vec![BindValue::Text(date.to_string()), BindValue::Int(run_id)],
+        };
+        match rt.block_on(databases.execute(&connection, query)) {
+            Ok(rows)
+                if rows.iter().map(|r| r["runId"].clone()).collect::<Vec<_>>()
+                    == vec![json!(run_id)] => {}
+            Ok(rows) => failures.push(format!("#{i} asked {run_id} got {rows:?}")),
+            Err(error) => failures.push(format!("#{i}: {error}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {N} failed: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(5)]
+    );
+}
+
+/// A query cancelled mid-flight may leave its statement cached on the connection; that
+/// connection must never serve another query, or the statement would be re-executed with its
+/// first parameters. Cancels queries at varying points, then checks every answer.
+#[test]
+#[ignore = "needs a StarRocks FE (MS_TEST_STARROCKS_URL)"]
+fn cancelled_queries_never_leave_a_statement_to_reuse() {
+    ensure_fixture();
+    let databases = one_connection();
+    let connection = databases.resolve(Some("sr")).unwrap();
+    let rt = runtime();
+    rt.block_on(async {
+        for i in 0..200u64 {
+            let (date, run_id) = RUNS[i as usize % RUNS.len()];
+            let query = BoundQuery {
+                sql: SUBQUERY_SQL.into(),
+                params: vec![BindValue::Text(date.to_string()), BindValue::Int(run_id)],
+            };
+            let cut = std::time::Duration::from_micros(200 * (i % 40));
+            let _ = tokio::time::timeout(cut, databases.execute(&connection, query)).await;
+        }
+        for _ in 0..5 {
+            for (date, run_id) in RUNS {
+                let query = BoundQuery {
+                    sql: SUBQUERY_SQL.into(),
+                    params: vec![BindValue::Text(date.to_string()), BindValue::Int(run_id)],
+                };
+                let rows = databases.execute(&connection, query).await.unwrap();
+                let got: Vec<_> = rows.iter().map(|row| row["runId"].clone()).collect();
+                assert_eq!(
+                    got,
+                    vec![json!(run_id)],
+                    "a cancelled query's statement was re-executed"
+                );
+            }
+        }
+    });
+}
+
+/// Upstream probe: how often the server loses a statement when `COM_STMT_CLOSE` is sent right
+/// behind `COM_STMT_EXECUTE` (sqlx's non-persistent path) vs after the result is read (what
+/// the crate does). Prints `CLOSE_RACE` lines; asserts nothing (4.1.4 loses none, 4.1.8 some).
+#[test]
+#[ignore = "needs a StarRocks FE (MS_TEST_STARROCKS_URL)"]
+fn upstream_close_sent_behind_execute() {
+    const N: usize = 200;
+    ensure_fixture();
+    runtime().block_on(async {
+        let mut connection = connect().await;
+        let version: String = sqlx::query_scalar("SELECT current_version()")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        for close_after_result in [false, true] {
+            let mut lost = 0;
+            for i in 0..N {
+                let (date, run_id) = RUNS[i % RUNS.len()];
+                let result = sqlx::query(POINT_SQL)
+                    .bind(date)
+                    .bind(run_id)
+                    .persistent(close_after_result)
+                    .fetch_all(&mut connection)
+                    .await;
+                if close_after_result {
+                    connection.clear_cached_statements().await.unwrap();
+                }
+                if let Err(error) = result {
+                    assert!(is_lost_statement(&error.to_string()), "{error}");
+                    lost += 1;
+                }
+            }
+            let when = if close_after_result {
+                "after the result"
+            } else {
+                "behind the execute"
+            };
+            println!("CLOSE_RACE StarRocks {version}: close sent {when}: {lost} of {N} lost");
         }
     });
 }

@@ -190,9 +190,10 @@ impl Connection {
         *execute_started = Instant::now();
         let flavor = self.flavor.get().copied().unwrap_or(Flavor::MySql);
         let arguments = mysql_arguments(&query.params, flavor)?;
-        let stream = sqlx::query_with(&query.sql, arguments)
-            .persistent(reuses_prepared_statements(flavor))
-            .fetch(&mut *connection);
+        if flavor == Flavor::StarRocks {
+            return self.run_starrocks(connection, &query.sql, arguments).await;
+        }
+        let stream = sqlx::query_with(&query.sql, arguments).fetch(&mut *connection);
         match self.bounded(self.collect(stream, decode::mysql_row)).await {
             Ok(result) => result,
             Err(timeout) => {
@@ -200,6 +201,34 @@ impl Connection {
                 Err(timeout)
             }
         }
+    }
+
+    /// Prepares, executes and closes one statement, and sends the close only once the result
+    /// has been read. sqlx's non-persistent path sends `COM_STMT_CLOSE` right behind
+    /// `COM_STMT_EXECUTE`, and StarRocks 4.1.8 may run the close first ("Not Found prepared
+    /// statement"); so the statement is cached, then the cache is cleared after the result.
+    /// Never re-executed (docs/starrocks-prepared-statement-stale-params.md): a connection
+    /// that may still cache a statement (timeout, cancellation, failed clear) never goes back
+    /// to the pool.
+    async fn run_starrocks(
+        &self,
+        connection: sqlx::pool::PoolConnection<sqlx::MySql>,
+        sql: &str,
+        arguments: MySqlArguments,
+    ) -> Result<Vec<Value>, DatabaseError> {
+        let mut guard = NoCachedStatement(Some(connection));
+        let connection = guard.connection();
+        let stream = sqlx::query_with(sql, arguments).fetch(&mut **connection);
+        let result = self
+            .bounded(self.collect(stream, decode::mysql_row))
+            .await?;
+        if sqlx::Connection::clear_cached_statements(&mut **connection)
+            .await
+            .is_ok()
+        {
+            guard.release();
+        }
+        result
     }
 
     /// A timed-out connection is detached and dropped, as in [`Self::run_mysql`].
@@ -300,19 +329,34 @@ impl Connection {
     }
 }
 
-fn saturating_u64(value: u128) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
+/// A pooled StarRocks connection that may cache a prepared statement. Dropped without
+/// [`Self::release`] (timeout, cancellation, failed clear), the connection is detached and
+/// closed instead of returned, so no later query can re-execute the statement.
+struct NoCachedStatement(Option<sqlx::pool::PoolConnection<sqlx::MySql>>);
+
+impl NoCachedStatement {
+    fn connection(&mut self) -> &mut sqlx::pool::PoolConnection<sqlx::MySql> {
+        self.0
+            .as_mut()
+            .expect("connection taken only by release or drop")
+    }
+
+    /// The cache is empty: the connection goes back to the pool.
+    fn release(mut self) {
+        drop(self.0.take());
+    }
 }
 
-/// Whether a MySQL-protocol connection keeps its prepared statements for re-execution.
-/// StarRocks (3.5.20, 4.1.4) re-executes a prepared statement whose plan has a correlated
-/// subquery with the parameter values of its first execution, so there every query is prepared,
-/// executed and closed (one extra round trip); docs/starrocks-prepared-statement-stale-params.md.
-fn reuses_prepared_statements(flavor: Flavor) -> bool {
-    match flavor {
-        Flavor::MySql => true,
-        Flavor::StarRocks => false,
+impl Drop for NoCachedStatement {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            drop(connection.detach());
+        }
     }
+}
+
+fn saturating_u64(value: u128) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 /// Binds the parameters for a MySQL-protocol statement. StarRocks' prepared-statement reader
